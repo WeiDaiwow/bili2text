@@ -9,6 +9,71 @@ from b2t.downloaders.base import Downloader
 from b2t.models import DownloadResult, SourceRef
 
 
+def _patch_bilibili_extractor() -> None:
+    """
+    Patch yt-dlp's BiliBiliIE to prefer reliable UPOS CDN mirrors (e.g. Akamai)
+    over mirrors protected by Tencent EdgeOne (mirrorcosov / mirrorcos), which
+    consistently return HTTP Error 567 / connection aborts for overseas requests.
+    """
+    try:
+        from yt_dlp.extractor.bilibili import BiliBiliIE
+    except ImportError:
+        return
+
+    if getattr(BiliBiliIE, "_b2t_mirror_patched", False):
+        return
+
+    orig_extract_formats = BiliBiliIE.extract_formats
+
+    def patched_extract_formats(self: Any, play_info: dict[str, Any]) -> list[dict[str, Any]]:
+        dash = play_info.get("dash") or {}
+        stream_lists: list[list[dict[str, Any]]] = []
+        if isinstance(dash.get("video"), list):
+            stream_lists.append(dash["video"])
+        if isinstance(dash.get("audio"), list):
+            stream_lists.append(dash["audio"])
+
+        for s_list in stream_lists:
+            for item in s_list:
+                if not isinstance(item, dict):
+                    continue
+                base = item.get("baseUrl") or item.get("base_url") or ""
+                backups = item.get("backupUrl") or item.get("backup_url") or []
+                if not backups:
+                    continue
+                # If base URL uses mirrorcos / mirrorcosov, or backup has akam, pick best mirror
+                if "cosov" in base or "mirrorcos" in base:
+                    chosen = None
+                    for b in backups:
+                        if "akam" in b:
+                            chosen = b
+                            break
+                    if not chosen:
+                        for b in backups:
+                            if "cosov" not in b and "mirrorcos" not in b:
+                                chosen = b
+                                break
+                    if chosen:
+                        item["baseUrl"] = chosen
+                        if "base_url" in item:
+                            item["base_url"] = chosen
+
+        for fragment in play_info.get("durl") or []:
+            if isinstance(fragment, dict):
+                base = fragment.get("url") or ""
+                backups = fragment.get("backup_url") or []
+                if ("cosov" in base or "mirrorcos" in base) and backups:
+                    for b in backups:
+                        if "akam" in b or ("cosov" not in b and "mirrorcos" not in b):
+                            fragment["url"] = b
+                            break
+
+        return orig_extract_formats(self, play_info)
+
+    BiliBiliIE.extract_formats = patched_extract_formats
+    BiliBiliIE._b2t_mirror_patched = True
+
+
 class YtDlpDownloader(Downloader):
     name = "yt-dlp"
 
@@ -21,6 +86,7 @@ class YtDlpDownloader(Downloader):
         settings: Settings,
         *,
         progress=None,
+        format_override: str | None = None,
     ) -> DownloadResult:
         if source.kind != "bilibili":
             raise ValueError("yt-dlp downloader only supports bilibili sources")
@@ -34,7 +100,16 @@ class YtDlpDownloader(Downloader):
                 "yt-dlp is not installed. Run `uv sync` to install the core dependencies."
             ) from exc
 
+        _patch_bilibili_extractor()
+
         ydl_opts = self._build_ydl_opts(source, settings)
+        if format_override:
+            ydl_opts["format"] = format_override
+            if format_override in ("ba/b", "ba", "bestaudio"):
+                ydl_opts.pop("merge_output_format", None)
+            elif "bv" in format_override:
+                ydl_opts.setdefault("merge_output_format", "mp4")
+
         if progress is not None:
             def progress_hook(data: dict[str, Any]) -> None:
                 status = data.get("status")
@@ -84,6 +159,14 @@ class YtDlpDownloader(Downloader):
             "noprogress": True,
             "quiet": True,
             "no_warnings": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "file_access_retries": 5,
+            "socket_timeout": 30,
+            "retry_sleep_functions": {
+                "http": lambda n: min(2 ** n, 10),
+                "fragment": lambda n: min(2 ** n, 10),
+            },
         }
 
         # Transcription only needs the audio track, so download audio-only by
@@ -129,12 +212,6 @@ class YtDlpDownloader(Downloader):
         return ydl_opts
 
     def _resolve_video_path(self, ydl: Any, info: dict[str, Any]) -> Path:
-        requested_downloads = info.get("requested_downloads") or []
-        for requested in requested_downloads:
-            filepath = requested.get("filepath")
-            if filepath:
-                return Path(filepath)
-
         prepared = Path(ydl.prepare_filename(info))
         if prepared.exists():
             return prepared
@@ -142,5 +219,11 @@ class YtDlpDownloader(Downloader):
         merged_mp4 = prepared.with_suffix(".mp4")
         if merged_mp4.exists():
             return merged_mp4
+
+        requested_downloads = info.get("requested_downloads") or []
+        for requested in requested_downloads:
+            filepath = requested.get("filepath")
+            if filepath and Path(filepath).exists():
+                return Path(filepath)
 
         return prepared
